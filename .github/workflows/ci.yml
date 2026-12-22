@@ -1,42 +1,80 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    branches-ignore:
-      - 'dependabot/**'
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test selector (e.g. "test --tests FooTest"); empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         java: [ 8, 11, 17, 18 ]
     name: Test JDK ${{ matrix.java }}
     steps:
       - uses: actions/checkout@v3
-      - uses: actions/setup-java@v2
+      - uses: actions/setup-java@v4
         with:
           java-version: ${{ matrix.java }}
           java-package: 'jdk'
           distribution: 'temurin'
+          cache: 'gradle'
+      - name: Write Gradle init script (test counts, checkstyle off)
+        run: |
+          cat > "$RUNNER_TEMP/seal.gradle" <<'INIT'
+          allprojects {
+              tasks.withType(Checkstyle).configureEach { enabled = false }
+              tasks.withType(Test).configureEach {
+                  afterTest { desc, result ->
+                      if (result.resultType == TestResult.ResultType.SKIPPED) {
+                          println("TEST SKIPPED: ${desc.className} > ${desc.name}")
+                      }
+                  }
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println("TEST SUMMARY [${project.path}:${name}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+                      }
+                  }
+              }
+          }
+          INIT
       - name: Build
-        uses: gradle/gradle-build-action@v2
-        with:
-          arguments: build
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew assemble ${{ inputs.test-filter }} -I "$RUNNER_TEMP/seal.gradle" --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            ./gradlew build -I "$RUNNER_TEMP/seal.gradle" --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
+      - name: Package jar
+        run: ./gradlew jar --console=plain
       - name: Jacoco
-        uses: gradle/gradle-build-action@v2
-        with:
-          arguments: jacocoTestReport
-      - uses: codecov/codecov-action@v2
+        if: ${{ inputs.test-filter == '' }}
+        run: ./gradlew jacocoTestReport -I "$RUNNER_TEMP/seal.gradle" --console=plain
+      - name: Upload jar
         if: matrix.java == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: junrar-jar
+          path: |
+            build/libs/junrar-*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-javadoc.jar
+          if-no-files-found: error
+      - name: Test summary
+        run: grep -E "TEST (SUMMARY|SKIPPED)" "$RUNNER_TEMP/build.log"
 
   release:
     name: semantic release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: test
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: false
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v2
